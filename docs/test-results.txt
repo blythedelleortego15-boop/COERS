@@ -1,0 +1,20 @@
+✔ full sections require an explicit audited registrar override (6.097538ms)
+✔ section selection enforces grade, school year and SHS strand (2.08853ms)
+✔ learners cannot invoke staff mutations or assign a section (0.322168ms)
+✔ complete enrollment lifecycle, server permissions, exports and persistence (4088.733096ms)
+✔ password hashing uses independent salts and rejects wrong passwords (737.168635ms)
+✔ encrypted documents authenticate their ciphertext (10.343353ms)
+✔ file type spoofing is rejected (3.283999ms)
+✔ CSV values cannot become spreadsheet formulas (0.878521ms)
+✔ learner draft mapping restores No LRN state and stage on direct links (5.266336ms)
+✔ all four wizard steps provide their original fields and handlers (6.453173ms)
+✔ client database writes are disabled (1.92475ms)
+✔ core UI screens and production actions remain present (2.241741ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4315.747123

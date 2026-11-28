@@ -1,0 +1,123 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {randomBytes} from 'node:crypto';
+// This suite requires a disposable schema, never the production database.
+const enabled=process.env.RUN_DB_TESTS==='1';
+test('complete enrollment lifecycle, server permissions, exports and persistence',{skip:!enabled},async()=>{
+ process.env.NODE_ENV='test';
+ process.env.SMTP_HOST='smtp.example.test';process.env.SMTP_PORT='465';process.env.SMTP_SECURE='true';process.env.SMTP_USER='';process.env.SMTP_PASSWORD='';process.env.MAIL_FROM='no-reply@example.test';
+ const {app,mailTransport}=await import('../src/server.js');const {pool,transaction,publicState,load}=await import('../src/repository.js');const {tables,schemaSQL}=await import('../src/schema.js');const {hashPassword,digest}=await import('../src/security.js');const {Model}=await import('../src/model.js');const {config}=await import('../src/config.js');
+ assert.match(config.db.database,/test/i,'Integration tests require a database name containing test');
+ const sentResetEmails=[];mailTransport.sendMail=async message=>{sentResetEmails.push(message);return {accepted:[message.to]};};
+ const c=await pool.getConnection();for(const statement of schemaSQL().split(';').map(s=>s.trim()).filter(Boolean))await c.query(statement);c.release();
+ const suffix=randomBytes(4).toString('hex'),adminEmail=`admin-${suffix}@example.test`,pw=' Long integration password 42! ';
+ await transaction(async db=>{
+  const m=new Model(db,0);if(!db.school_years.length)db.school_years.push({id:1,label:'SY 2026–2027',is_active:1,is_open:1});
+  if(!db.grade_levels.length)[7,8,9,10,11,12].forEach((g,i)=>db.grade_levels.push({id:i+1,code:String(g),name:'Grade '+g,is_shs:g>=11?1:0}));
+  if(!db.document_types.length)[['PSA','one_time'],['SF9','annual'],['GMC','annual'],['ID2X2','one_time']].forEach(([code,frequency],i)=>db.document_types.push({id:i+1,code,name:code,frequency,note:'Test requirement',applies:'all'}));
+  const id=m.nid(db,'u');db.users.push({id,email:adminEmail,pw:await hashPassword(pw),role:'admin',status:'active',must_change_password:0,created_at:m.now(),last_login:null});db.staff.push({id:m.nid(db,'st'),user_id:id,full_name:'Test Administrator',position:'Registrar',department:'Test'});
+ });
+ let server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));let base='http://127.0.0.1:'+server.address().port;
+ function client(){return {cookie:'',csrf:'',async call(url,body,method,origin=config.origin){const r=await fetch(base+url,{method:method||(body===undefined?'GET':'POST'),headers:{Origin:origin,...(this.cookie?{Cookie:this.cookie}:{}),...(body instanceof FormData?{}:body===undefined?{}:{'Content-Type':'application/json'}),...(this.csrf?{'X-CSRF-Token':this.csrf}:{})},body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body)});const cookie=r.headers.get('set-cookie');if(cookie)this.cookie=cookie.split(';')[0];return r;},async state(){const r=await this.call('/api/bootstrap');assert.equal(r.status,200);const d=await r.json();this.csrf=d.csrf;return d;},async action(name,p={}){return this.call('/api/actions/'+name,p);}};}
+ const anon=client(),student=client(),other=client(),admin=client();
+ const expect=async(r,status)=>{if(r.status!==status)assert.fail(`${r.status} instead of ${status}: ${await r.text()}`);return r;};
+ try{
+  let state=await anon.state();assert.equal(state.db.users.length,0);assert.equal(state.db.audit_logs.length,0);
+  await expect(await anon.action('year-create',{label:'SY 2027–2028'}),401);
+  await expect(await student.call('/api/auth/register',{email:`learner-${suffix}@example.test`,pw,lrn:'1234'}),400);
+  const lrn='1234'+String(parseInt(suffix,16)).padStart(8,'0').slice(-8);
+  const learnerEmail=`learner-${suffix}@example.test`;
+  await expect(await anon.call('/api/auth/register',{email:`origin-${suffix}@example.test`,pw,lrn:''},undefined,'https://untrusted.example'),403);
+  await expect(await student.call('/api/auth/register',{email:learnerEmail,pw,lrn}),201);state=await student.state();const uid=state.session.userId;assert.equal(state.db.users[0].pw,undefined);
+  await expect(await student.action('password-verify',{current:'incorrect current password'}),400);
+  await expect(await student.action('password-verify',{current:pw}),200);
+  const recoveryMessage='If an active student account uses that email address, a password reset link will be sent.';
+  let resetRequest=await expect(await anon.call('/api/auth/password-reset/request',{email:learnerEmail}),202);assert.equal((await resetRequest.json()).message,recoveryMessage);await new Promise(resolve=>setTimeout(resolve,20));assert.equal(sentResetEmails.length,1);
+  resetRequest=await expect(await anon.call('/api/auth/password-reset/request',{email:`unknown-${suffix}@example.test`}),202);assert.equal((await resetRequest.json()).message,recoveryMessage);assert.equal(sentResetEmails.length,1);
+  await expect(await anon.call('/api/auth/password-reset/request',{email:learnerEmail}),202);assert.equal(sentResetEmails.length,1,'per-account cooldown prevents repeat mail');
+  const resetToken=sentResetEmails[0].text.match(/token=([a-f0-9]{64})/)?.[1];assert.ok(resetToken);
+  const [[storedReset]]=await pool.execute('SELECT token_hash FROM password_reset_tokens WHERE user_id=?',[uid]);assert.equal(storedReset.token_hash,digest(resetToken));
+  const newPassword='Updated integration password 44!';
+  await expect(await anon.call('/api/auth/password-reset/complete',{token:resetToken,password:newPassword}),200);
+  await expect(await anon.call('/api/auth/password-reset/complete',{token:resetToken,password:newPassword}),400);
+  const [[remainingSessions]]=await pool.execute('SELECT COUNT(*) AS n FROM sessions WHERE user_id=?',[uid]);assert.equal(remainingSessions.n,0);
+  await expect(await anon.call('/api/auth/login',{ident:learnerEmail,pw,portal:'student'}),401);
+  await expect(await student.call('/api/auth/login',{ident:learnerEmail,pw:'Incorrect password 44!',portal:'student'}),401);
+  await expect(await student.call('/api/auth/login',{ident:learnerEmail.toUpperCase(),pw:newPassword,portal:'student'}),200);state=await student.state();assert.equal(state.session.userId,uid);
+  await expect(await student.call('/api/auth/logout',{}),200);assert.equal((await student.state()).session,null);
+  await expect(await student.call('/api/auth/login',{ident:lrn,pw:newPassword,portal:'student'}),200);state=await student.state();assert.equal(state.session.userId,uid);
+  await expect(await other.call('/api/auth/register',{email:`other-${suffix}@example.test`,pw}),201);await other.state();
+  await expect(await anon.call('/api/auth/register',{email:`duplicate-${suffix}@example.test`,pw,lrn}),409);
+  await expect(await anon.call('/api/auth/login',{ident:`learner-${suffix}@example.test`,pw:newPassword,portal:'admin'}),403);
+  await expect(await anon.call('/api/auth/login',{ident:`learner-${suffix}@example.test`,pw:'Incorrect password 44!',portal:'admin'}),401);
+  await expect(await admin.call('/api/auth/login',{ident:adminEmail,pw,portal:'admin'}),200);await admin.state();
+  await expect(await student.action('section-create',{name:'Hacked',grade:1}),403);
+  const savedCsrf=student.csrf;student.csrf='forged';await expect(await student.action('draft',{form:{}}),403);student.csrf=savedCsrf;
+  const form={with_lrn:'With LRN',lrn,last_name:'Test',first_name:'Learner',birthdate:'2013-05-01',sex:'Female',mother_tongue:'Inabaknon (Abaknon)',c_barangay:'Oson',c_municipality:'Capul',c_province:'Northern Samar',same_as_permanent:true,mother_name:'Test Parent',mother_contact:'09123456789',contact_number:'09123456789',grade_level:'Grade 7',enrollment_type:'New',declared:true,consent:true,privacy:true,signature:'Test Parent'};
+  await expect(await student.action('draft',{form,step:3}),200);
+  await expect(await student.action('draft',{form:{...form,same_as_permanent:false,p_barangay:'San Luis',p_municipality:'Capul',p_province:'Northern Samar'},step:3}),200);
+  let addressState=await student.state();assert.equal(addressState.db.addresses.find(a=>a.type==='permanent').barangay,'San Luis');
+  await expect(await student.action('draft',{form,step:3}),200);state=await student.state();const enrollment=state.db.enrollments[0];assert.equal(state.db.addresses.filter(a=>a.type==='permanent').length,1);
+  await expect(await student.action('submit',{form}),400);
+  let fd=new FormData();fd.append('file',new Blob(['evil'],{type:'application/pdf'}),'bad.pdf');await expect(await student.call('/api/documents/1',fd),400);
+  fd=new FormData();fd.append('file',new Blob([new Uint8Array(5*1024*1024+1)],{type:'application/pdf'}),'large.pdf');await expect(await student.call('/api/documents/1',fd),400);
+  const pdf=Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF');
+  for(const type of state.db.document_types){fd=new FormData();fd.append('file',new Blob([pdf],{type:'application/pdf'}),'document.pdf');await expect(await student.call('/api/documents/'+type.id,fd),201);}
+  state=await student.state();const doc=state.db.documents[0];const disk=await fs.readFile(path.join(config.files,doc.stored_name));assert.equal(disk.includes(pdf),false);
+  await expect(await other.call('/api/documents/'+doc.id+'/file'),403);await expect(await anon.call('/api/documents/'+doc.id+'/file'),401);const own=await expect(await student.call('/api/documents/'+doc.id+'/file'),200);assert.deepEqual(Buffer.from(await own.arrayBuffer()),pdf);
+  assert.equal((await other.state()).db.documents.length,0);assert.equal((await other.state()).db.enrollments.length,0);
+  await expect(await student.action('submit',{form}),200);await expect(await student.action('submit',{form}),409);await expect(await student.action('draft',{form:{...form,first_name:'tampered'}}),409);
+  await expect(await admin.action('assign',{id:enrollment.id,sectionId:1}),404);
+  const eventController=new AbortController();const events=await fetch(base+'/api/events',{headers:{Cookie:student.cookie},signal:eventController.signal});assert.equal(events.status,200);const eventReader=events.body.getReader();await eventReader.read();
+  await expect(await admin.action('status',{id:enrollment.id,to:'UNDER_REVIEW',comment:'Screening'}),200);
+  const update=await eventReader.read();assert.ok(new TextDecoder().decode(update.value).includes('data: update'));await eventReader.cancel();eventController.abort();
+  await expect(await admin.action('status',{id:enrollment.id,to:'APPROVED',comment:'premature'}),409);
+  await expect(await admin.action('status',{id:enrollment.id,to:'INCOMPLETE',comment:''}),400);
+  await expect(await admin.action('status',{id:enrollment.id,to:'INCOMPLETE',comment:'Please correct spelling.'}),200);
+  await expect(await student.action('submit',{form:{...form,first_name:'Corrected'}}),200);
+  for(const d of (await student.state()).db.documents)await expect(await admin.action('verify',{id:d.id,on:true}),200);
+  await expect(await admin.action('status',{id:enrollment.id,to:'APPROVED',comment:'All verified'}),200);
+  await expect(await admin.action('section-create',{name:'Test Section '+suffix,grade:1,capacity:1}),200);
+  const sec=(await admin.state()).db.sections.find(s=>s.name==='Test Section '+suffix);
+  await expect(await admin.action('assign',{id:enrollment.id,sectionId:sec.id}),200);
+  state=await student.state();assert.equal(state.db.enrollments[0].status,'ENROLLED');const qr=state.db.qr_codes[0];assert.match(qr.token,/^[a-f0-9]{64}$/);const page=await expect(await anon.call('/verify/'+qr.token),200);const html=await page.text();assert.ok(html.includes(sec.name));assert.ok(!html.includes(lrn));assert.ok(!html.includes('Corrected'));assert.ok(state.db.notifications.length>=4);
+  await expect(await student.call('/api/reports/csv',{}),403);
+  for(const format of ['csv','xlsx','pdf','lis']){const r=await expect(await admin.call('/api/reports/'+format,{grade:'ALL',status:'ALL'}),200);const bytes=Buffer.from(await r.arrayBuffer());assert.ok(bytes.length>20);if(format==='pdf')assert.equal(bytes.subarray(0,5).toString(),'%PDF-');if(format==='xlsx'){assert.equal(bytes.subarray(0,2).toString(),'PK');const {unzipSync,strFromU8}=await import('fflate');const files=unzipSync(bytes);assert.ok(files['xl/worksheets/sheet1.xml']);assert.ok(strFromU8(files['xl/worksheets/sheet1.xml']).includes('Corrected'));}}
+  await expect(await admin.action('section-delete',{id:sec.id}),409);
+  await expect(await admin.action('announcement-create',{title:'Test notice',body:'Enrollment reminder'}),200);
+  await expect(await admin.action('event-save',{id:'new',form:{title:'Test Event',description:'Published test',event_date:'2027-01-01',start_time:'08:00',end_time:'09:00',location:'School',status:'published'}}),200);assert.ok((await anon.state()).db.campus_events.some(e=>e.title==='Test Event'));
+  const sharp=(await import('sharp')).default;const png=await sharp({create:{width:30,height:20,channels:3,background:'#ec3013'}}).png().toBuffer();
+  let mediaForm=new FormData();mediaForm.append('file',new Blob([png],{type:'image/png'}),'background.png');mediaForm.append('slot','landing');
+  const mediaResponse=await expect(await admin.call('/api/media',mediaForm),201);const media=(await mediaResponse.json()).media;
+  const publicImage=await expect(await anon.call('/media/'+media.id),200);assert.equal(publicImage.headers.get('content-type'),'image/jpeg');
+  await expect(await admin.action('appearance-remove',{slot:'landing'}),200);await expect(await anon.call('/media/'+media.id),404);
+  const event=(await admin.state()).db.campus_events.find(e=>e.title==='Test Event');
+  await expect(await admin.action('event-save',{id:event.id,form:{...event,image:{id:media.id}}}),200);await expect(await anon.call('/media/'+media.id),200);
+  await expect(await admin.action('event-toggle',{id:event.id}),200);assert.ok(!(await anon.state()).db.campus_events.some(e=>e.id===event.id));await expect(await anon.call('/media/'+media.id),404);
+  await expect(await admin.action('event-delete',{id:event.id}),200);
+  const note=(await admin.state()).db.announcements.find(a=>a.title==='Test notice');await expect(await admin.action('announcement-toggle',{id:note.id}),200);assert.ok(!(await anon.state()).db.announcements.some(a=>a.id===note.id));
+  await expect(await student.action('notifications-read'),200);assert.ok((await student.state()).db.notifications.every(n=>n.read_at));
+  const otherForm={...form,with_lrn:'No LRN yet',lrn:'',first_name:'Other learner'};
+  await expect(await other.action('draft',{form:otherForm}),200);let otherState=await other.state();
+  for(const type of otherState.db.document_types){const upload=new FormData();upload.append('file',new Blob([pdf],{type:'application/pdf'}),'other.pdf');await expect(await other.call('/api/documents/'+type.id,upload),201);}
+  await expect(await other.action('submit',{form:otherForm}),200);const otherEnr=(await other.state()).db.enrollments[0];
+  await expect(await admin.action('status',{id:otherEnr.id,to:'REJECTED',comment:'Synthetic rejection test.'}),200);assert.equal((await other.state()).db.enrollments[0].status,'REJECTED');
+  await expect(await other.action('submit',{form:otherForm}),409);
+  await expect(await admin.action('personnel-create',{name:'Temporary Test Personnel',email:`staff-${suffix}@example.test`,pw,position:'Staff'}),200);
+  const staff=client();await expect(await staff.call('/api/auth/login',{ident:`staff-${suffix}@example.test`,pw,portal:'admin'}),200);const staffState=await staff.state();assert.equal(staffState.session.mustChangePassword,true);
+  await expect(await staff.action('year-create',{label:'SY 2030–2031'}),403);
+  await expect(await staff.action('password-change',{current:pw,password:'Changed integration password 43!'}),200);assert.equal((await staff.state()).session.mustChangePassword,false);
+  await expect(await admin.action('personnel-toggle',{id:staffState.session.userId}),200);assert.equal((await staff.state()).session,null);
+  // Database uniqueness, actual relational FKs and rollback.
+  const dbconn=await pool.getConnection();const [counts]=await dbconn.query("SELECT COUNT(*) n FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE()");assert.ok(counts[0].n>20);const [addresses]=await dbconn.query('SELECT COUNT(*) n FROM addresses WHERE learner_id=?',[state.db.learners[0].id]);assert.equal(addresses[0].n,1);dbconn.release();
+  await expect(await admin.action('year-create',{label:'SY 2027–2028'}),200);let year=(await admin.state()).db.school_years.find(y=>y.label==='SY 2027–2028');await expect(await admin.action('year-activate',{id:year.id}),200);await expect(await student.action('draft',{form}),409);await expect(await admin.action('year-toggle',{id:year.id}),200);await expect(await student.action('draft',{form}),200);
+  const next=(await student.state()).db.enrollments.find(e=>e.school_year_id===year.id);assert.ok(next);const m=await transaction(db=>new Model(db,uid).requiredDocs(db.enrollments.find(e=>e.id===next.id),state.db.learners[0].id).map(r=>({frequency:r.type.frequency,carried:!!r.carried})));assert.ok(m.filter(r=>r.frequency==='one_time').every(r=>r.carried));assert.ok(m.filter(r=>r.frequency==='annual').every(r=>!r.carried));
+  // Restart HTTP server and close pool connections, then reload from MySQL.
+  await new Promise(r=>server.close(r));server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));base='http://127.0.0.1:'+server.address().port;state=await student.state();assert.equal(state.session.userId,uid);assert.equal(state.db.enrollments.find(e=>e.id===enrollment.id).status,'ENROLLED');
+  const rawSession=student.cookie.match(/coers_session=([a-f0-9]{64})/)?.[1];assert.ok(rawSession);await pool.execute('UPDATE sessions SET expires_at=? WHERE token_hash=?',[Date.now()-1,digest(rawSession)]);assert.equal((await student.state()).session,null);
+  await expect(await student.call('/api/auth/login',{ident:lrn,pw:newPassword,portal:'student'}),200);state=await student.state();assert.equal(state.session.userId,uid);
+  await expect(await student.call('/api/auth/logout',{}),200);assert.equal((await student.state()).session,null);
+ }finally{await new Promise(r=>server.close(r));await pool.end();}
+});
